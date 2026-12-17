@@ -220,9 +220,16 @@ async function dispatch(kind: ParserKind, bytes: Uint8Array, name: string, onPro
 /** Final clean-up: trimmed text, no empty sections, at least one section, non-empty titles. */
 function finalize(book: ParsedBook, kind: ParserKind): ParsedBook {
   const sections: ParsedSection[] = book.sections
-    .map((s) => ({ title: s.title.replace(/\s+/g, ' ').trim(), text: s.text.replace(/\n{3,}/g, '\n\n').trim() }))
-    .filter((s) => s.text);
-  if (!sections.length) throw new ParseError('empty', `No readable text was found in this ${NAMES[kind]} file.`);
+    .map((s) => {
+      const rich = s.rich?.filter((h) => h.trim());
+      return {
+        title: s.title.replace(/\s+/g, ' ').trim(),
+        text: s.text.replace(/\n{3,}/g, '\n\n').trim(),
+        ...(rich?.length ? { rich } : {}),
+      };
+    })
+    .filter((s) => s.text || s.rich);
+  if (!sections.some((x) => x.text)) throw new ParseError('empty', `No readable text was found in this ${NAMES[kind]} file.`);
   sections.forEach((s, i) => {
     if (!s.title) s.title = sections.length === 1 ? book.title : `Section ${i + 1}`;
   });
@@ -231,6 +238,7 @@ function finalize(book: ParsedBook, kind: ParserKind): ParsedBook {
     author: book.author?.replace(/\s+/g, ' ').trim() || undefined,
     cover: book.cover,
     sections,
+    ...(book.images?.length ? { images: book.images } : {}),
   };
 }
 

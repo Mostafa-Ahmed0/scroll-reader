@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Scroll app icon (master): a page of text with a scroll bar. `npm run icons` builds the PNGs from <g id="mark">. -->
+  <rect id="bg" width="512" height="512" rx="112" fill="#2f6f5e"/>
+  <g id="mark" transform="translate(256 256) scale(0.69) translate(-256 -256)" fill="none" stroke-linecap="round">
+    <rect x="96" y="56" width="280" height="400" rx="36" fill="#fbfaf7" stroke="none"/>
+    <g stroke="#2f6f5e" stroke-width="22" stroke-opacity="0.85">
+      <path d="M146 136 H326 M146 190 H326 M146 244 H290 M146 298 H326 M146 352 H262"/>
+    </g>
+    <path stroke="#fbfaf7" stroke-opacity="0.45" stroke-width="20" d="M430 76 V436"/>
+    <path stroke="#fbfaf7" stroke-width="20" d="M430 150 V250"/>
+  </g>
+</svg>

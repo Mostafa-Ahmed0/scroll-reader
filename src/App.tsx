@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { useSettings } from './core/settings';
 import { Library } from './library/Library';
 import { Reader } from './reader/Reader';
+import { NoticeBar } from './notice';
 
 // Hash routes ("#/read/<id>") so the app works from any folder, including GitHub Pages.
 const subscribe = (l: () => void) => {
@@ -22,12 +23,21 @@ export function App() {
     root.style.setProperty('--reader-leading', String(s.lineHeight));
     root.style.setProperty('--reader-width', `${s.width}ch`);
     root.style.setProperty('--reader-align', s.justify ? 'justify' : 'start');
+    // The phone's status bar / browser bar takes the page colour.
+    const bg = getComputedStyle(root).getPropertyValue('--bg').trim();
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', bg);
   }, [s]);
 
   const m = /^#\/read\/(.+)$/.exec(hash);
-  if (m) {
-    const id = decodeURIComponent(m[1]);
-    return <Reader key={id} bookId={id} onClose={() => (location.hash = '')} />;
-  }
-  return <Library onOpen={(id) => (location.hash = `/read/${encodeURIComponent(id)}`)} />;
+  const id = m ? decodeURIComponent(m[1]) : null;
+  return (
+    <>
+      {id ? (
+        <Reader key={id} bookId={id} onClose={() => (location.hash = '')} />
+      ) : (
+        <Library onOpen={(bookId) => (location.hash = `/read/${encodeURIComponent(bookId)}`)} />
+      )}
+      <NoticeBar />
+    </>
+  );
 }

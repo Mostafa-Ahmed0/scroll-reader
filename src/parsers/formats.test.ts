@@ -15,6 +15,9 @@ import { ParseError, UnsupportedFormatError, detectFormatAsync, parseFile, parse
 import { HuffCdic, palmDocDecompress, trailingSize } from './mobi';
 import { palmDocCompress } from './__fixtures__/builders';
 
+/** Title and text only (rich formatting is tested in rich.test.ts). */
+const plain = (sections: { title: string; text: string }[]) => sections.map(({ title, text }) => ({ title, text }));
+
 const words = (n: number, w = 'lorem') => Array.from({ length: n }, (_, i) => `${w}${i % 9}`).join(' ');
 const expectParseError = async (p: Promise<unknown>, code: string, msg?: RegExp) => {
   const err = await p.then(
@@ -86,7 +89,7 @@ describe('HTML', () => {
     const book = await parseFile(fileOf(html, 'page.html'));
     expect(book.title).toBe('Web Book');
     expect(book.author).toBe('Jo');
-    expect(book.sections).toEqual([
+    expect(plain(book.sections)).toEqual([
       { title: 'Chapter One', text: 'First para.\n\nSecond\n\nline' },
       { title: 'Chapter Two', text: 'A\n\nB\n\nx y' },
     ]);
@@ -109,7 +112,7 @@ describe('RTF', () => {
     const book = await parseFile(fileOf(rtf, 'doc.rtf'));
     expect(book.title).toBe('The RTF Book');
     expect(book.author).toBe('R. Author');
-    expect(book.sections).toEqual([
+    expect(plain(book.sections)).toEqual([
       { title: 'Chapter One', text: 'Caf\u00E9 \u2014 dash and bold text\n\nlink text\n\n\u041F\u0440\u0438' },
       { title: 'Chapter Two', text: 'Line\n\nnext tabbed' },
     ]);
@@ -144,7 +147,7 @@ describe('FB2', () => {
     expect(book.title).toBe('War and Peace');
     expect(book.author).toBe('Leo Tolstoy');
     expect(book.cover?.type).toBe('image/jpeg');
-    expect(book.sections).toEqual([
+    expect(plain(book.sections)).toEqual([
       { title: 'Chapter I', text: 'War and Peace\n\nFirst para.\n\nSecond para.' },
       { title: 'Chapter II', text: 'Line one\n\nLine two' },
     ]);
@@ -194,7 +197,7 @@ describe('EPUB', () => {
       fragmentToc: [['all', 'b', 'Part B']],
     });
     const book = await parseFile(fileOf(epub, 'ncx.epub'));
-    expect(book.sections).toEqual([
+    expect(plain(book.sections)).toEqual([
       { title: 'Part A', text: words(10) },
       { title: 'Part B', text: words(10, 'bee') },
     ]);
@@ -235,7 +238,7 @@ describe('DOCX / ODT / DOC', () => {
     );
     const book = await parseFile(fileOf(docx, 'file.docx'));
     expect(book).toMatchObject({ title: 'Doc Title', author: 'D. Author' });
-    expect(book.sections).toEqual([
+    expect(plain(book.sections)).toEqual([
       { title: 'Intro', text: `${words(20)}\n\nDetail\n\nMore & more.` },
       { title: 'Second', text: words(10, 'z') },
     ]);
@@ -248,7 +251,7 @@ describe('DOCX / ODT / DOC', () => {
     );
     const book = await parseFile(fileOf(odt, 'a.odt'));
     expect(book).toMatchObject({ title: 'ODT Title', author: 'O. Author' });
-    expect(book.sections).toEqual([
+    expect(plain(book.sections)).toEqual([
       { title: 'One', text: 'Hello world.\n\nitem' },
       { title: 'Two', text: 'Bye' },
     ]);
@@ -306,7 +309,7 @@ describe('MOBI', () => {
   it('MOBI6 without TOC: page breaks + headings; uncompressed; cp1252', async () => {
     const html = `<html><body><h1>Alpha</h1><p>${words(10)}</p><mbp:pagebreak/><h1>Beta</h1><p>caf\u00E9</p></body></html>`;
     const book = await parseFile(fileOf(buildMobi({ html, compression: 'none', encoding: 1252 }), 'x.azw'));
-    expect(book.sections).toEqual([
+    expect(plain(book.sections)).toEqual([
       { title: 'Alpha', text: words(10) },
       { title: 'Beta', text: 'caf\u00E9' },
     ]);
@@ -322,7 +325,7 @@ describe('MOBI', () => {
     const html = part('One', words(10)) + part('Two', words(10, 'kf'));
     const book = await parseFile(fileOf(buildMobi({ html, version: 8, extraFlows: ['p { color: red }'], title: 'KF8 Book' }), 'k.azw3'));
     expect(book.title).toBe('KF8 Book');
-    expect(book.sections).toEqual([
+    expect(plain(book.sections)).toEqual([
       { title: 'One', text: words(10) },
       { title: 'Two', text: words(10, 'kf') },
     ]);
@@ -338,7 +341,7 @@ describe('MOBI', () => {
     expect(sixWithExth.length).toBe(six.length);
     const book = await parseFile(fileOf(palmDb([...sixWithExth, utf8('BOUNDARY'), ...kf8]), 'combo.azw3'));
     expect(book.title).toBe('Combo');
-    expect(book.sections).toEqual([{ title: 'From KF8', text: 'new text' }]);
+    expect(plain(book.sections)).toEqual([{ title: 'From KF8', text: 'new text' }]);
   });
   it('plain PalmDOC (TEXtREAd) .pdb', async () => {
     const book = await parseFile(fileOf(buildMobi({ html: `Chapter 1\n\n${words(20)}\n\nChapter 2\n\n${words(20)}`, type: 'TEXtREAd' }), 'old.pdb'));

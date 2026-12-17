@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getContent, saveSpot } from '../core/db';
 import type { ReadingSpot } from '../core/types';
 import { useSettings } from '../core/settings';
-import { chapterAt, toBlocks } from './blocks';
+import { chapterAt, toBlocks, withPictures } from './blocks';
 import { SettingsPanel } from './SettingsPanel';
 
 const SAVE_DELAY = 400;
@@ -13,11 +13,29 @@ const READ_LINE = 72;
 /** Distance from the top of the document to the top of `el`. */
 const docTop = (el: Element) => el.getBoundingClientRect().top + window.scrollY;
 
+/**
+ * Object URLs for the book's pictures while it is open (released when it closes). `ready` turns true once
+ * they exist, so the reading spot is restored only after the pictures have their space on the page.
+ */
+function usePictureUrls(images: { blob: Blob }[] | undefined): { urls: string[]; ready: boolean } {
+  const [state, setState] = useState<{ for: unknown; urls: string[] }>({ for: null, urls: [] });
+  useEffect(() => {
+    if (!images?.length) return;
+    const urls = images.map((im) => URL.createObjectURL(im.blob));
+    setState({ for: images, urls });
+    return () => urls.forEach((u) => URL.revokeObjectURL(u));
+  }, [images]);
+  const ready = !images?.length || state.for === images;
+  return { urls: ready ? state.urls : [], ready };
+}
+
 export function Reader({ bookId, onClose }: { bookId: string; onClose: () => void }) {
   const book = useLiveQuery(() => db.books.get(bookId).then((b) => b ?? null), [bookId]);
   const content = useLiveQuery(() => getContent(bookId).then((c) => c ?? null), [bookId]);
   const settings = useSettings();
   const { blocks, chapters } = useMemo(() => toBlocks(content?.sections ?? []), [content]);
+  const pictures = usePictureUrls(content?.images ?? undefined);
+  const htmls = useMemo(() => blocks.map((b) => (b.html ? withPictures(b.html, pictures.urls) : '')), [blocks, pictures.urls]);
 
   const article = useRef<HTMLElement>(null);
   const spot = useRef<ReadingSpot>({ block: 0, offset: 0 });
@@ -67,7 +85,7 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
 
   // Put the reader back where it was, once the text is on screen (and again once the fonts have loaded).
   useLayoutEffect(() => {
-    if (restored.current || !book || !content || !blocks.length) return;
+    if (restored.current || !book || !content || !blocks.length || !pictures.ready) return;
     restored.current = true;
     spot.current = book.spot ?? { block: 0, offset: 0 };
     scrollToSpot(spot.current);
@@ -75,7 +93,7 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
     fraction.current = scrolledFraction();
     setProgress(fraction.current);
     void document.fonts?.ready.then(() => scrollToSpot(spot.current));
-  }, [book, content, blocks, chapters, scrollToSpot]);
+  }, [book, content, blocks, chapters, scrollToSpot, pictures.ready]);
 
   // Changing the text size or width moves everything: keep the same paragraph at the top.
   useLayoutEffect(() => {
@@ -198,7 +216,15 @@ export function Reader({ bookId, onClose }: { bookId: string; onClose: () => voi
       {panel === 'settings' && <SettingsPanel />}
 
       <article ref={article} className="text" onClick={onTextClick}>
-        {blocks.map((b, i) => (b.kind === 'h' ? <h2 key={i}>{b.text}</h2> : <p key={i}>{b.text}</p>))}
+        {blocks.map((b, i) =>
+          b.kind === 'h' ? (
+            <h2 key={i}>{b.text}</h2>
+          ) : b.html ? (
+            <div key={i} className="rb" dangerouslySetInnerHTML={{ __html: htmls[i] }} />
+          ) : (
+            <p key={i}>{b.text}</p>
+          ),
+        )}
       </article>
       <div className="the-end">— The end —</div>
 

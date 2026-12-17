@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { addBook, db, deleteBook, sortForLibrary } from '../core/db';
+import { addBook, db, deleteBook, keepStorage, sortForLibrary } from '../core/db';
 import type { Book } from '../core/types';
 import { FORMAT_CAVEAT, supportedFormatsText } from '../parsers/formats';
 
@@ -28,6 +28,7 @@ function useImporter() {
         set({ state: 'error', message: e instanceof Error ? e.message : String(e) });
       }
     }
+    void keepStorage();
     // Successful imports show up in the library; keep only the failures on screen.
     setJobs((all) => all.filter((j) => j.state === 'error'));
   };

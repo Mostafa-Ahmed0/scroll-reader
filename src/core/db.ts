@@ -43,9 +43,21 @@ export async function addBook(parsed: ParsedBook, file: { name: string; size: nu
   };
   await db.transaction('rw', db.books, db.contents, async () => {
     await db.books.add(book);
-    await db.contents.add({ bookId: book.id, sections });
+    await db.contents.add({ bookId: book.id, sections, ...(parsed.images?.length ? { images: parsed.images } : {}) });
   });
   return book;
+}
+
+/**
+ * Ask the browser not to clear the library when space runs low (Safari otherwise may after a week unused).
+ * Browsers decide silently or ask once; asking again later is harmless.
+ */
+export async function keepStorage(): Promise<void> {
+  try {
+    if (navigator.storage?.persist && !(await navigator.storage.persisted())) await navigator.storage.persist();
+  } catch {
+    // not supported: nothing to do
+  }
 }
 
 export async function getContent(bookId: string): Promise<BookContent | undefined> {

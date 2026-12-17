@@ -4,6 +4,7 @@
  */
 import type { ParsedSection } from '../core/types';
 import { tooLarge } from './errors';
+import { escapeHtml } from './rich';
 
 /** A paragraph or heading produced by any format reader. */
 export interface Block {
@@ -11,6 +12,27 @@ export interface Block {
   text: string;
   /** Heading level, 1 = top. Only for kind 'h'. */
   level?: number;
+  /** Safe HTML of this block (rich mode, see rich.ts). A block with html but no text is a picture. */
+  html?: string;
+}
+
+/** Section text (and rich blocks, when any block has HTML) from blocks. */
+export function joinBlocks(bs: Block[]): { text: string; rich?: string[] } {
+  const kept = bs.filter((b) => b.text || b.html);
+  const text = kept
+    .filter((b) => b.text)
+    .map((b) => b.text)
+    .join('\n\n');
+  if (!kept.some((b) => b.html)) return { text };
+  return { text, rich: kept.map((b) => b.html ?? `<p>${escapeHtml(b.text)}</p>`) };
+}
+
+/** Append one section's content to another's (books split a chapter over several files). */
+export function appendSection<T extends ParsedSection>(a: T, b: { text: string; rich?: string[] }): T {
+  const text = a.text && b.text ? `${a.text}\n\n${b.text}` : a.text || b.text;
+  if (!a.rich && !b.rich) return { ...a, text };
+  const asRich = (s: { text: string; rich?: string[] }) => s.rich ?? (s.text ? s.text.split('\n\n').map((p) => `<p>${escapeHtml(p)}</p>`) : []);
+  return { ...a, text, rich: [...asRich(a), ...asRich(b)] };
 }
 
 /** Hard cap on produced text (characters). ~8 million words; beyond that something is wrong. */
@@ -149,16 +171,16 @@ export function sectionsFromBlocks(blocks: Block[], opts: SectionOptions = {}): 
       ? firstIdx
       : -1;
 
-  const sections: { title: string; paras: string[] }[] = [];
-  let cur: { title: string; paras: string[] } | null = null;
-  const front: string[] = [];
+  const sections: { title: string; paras: Block[] }[] = [];
+  let cur: { title: string; paras: Block[] } | null = null;
+  const front: Block[] = [];
   let totalChars = 0;
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    if (!b.text || i === skipIdx) continue;
+    if ((!b.text && !b.html) || i === skipIdx) continue;
     totalChars += b.text.length;
     if (totalChars > MAX_TEXT_CHARS) throw tooLarge('This book has more text than Scroll can handle.');
-    const isSplit = b.kind === 'h' && splitLevel !== null && (b.level ?? 1) <= splitLevel;
+    const isSplit = b.kind === 'h' && !!b.text && splitLevel !== null && (b.level ?? 1) <= splitLevel;
     if (isSplit) {
       const title = prettifyHeading(b.text);
       if (cur && cur.paras.length === 0) {
@@ -169,29 +191,29 @@ export function sectionsFromBlocks(blocks: Block[], opts: SectionOptions = {}): 
         sections.push(cur);
       }
     } else if (cur) {
-      cur.paras.push(b.text);
+      cur.paras.push(b);
     } else {
-      front.push(b.text);
+      front.push(b);
     }
   }
 
   if (sections.length === 0) {
-    return [{ title: opts.singleTitle ?? '', text: front.join('\n\n') }];
+    return [{ title: opts.singleTitle ?? '', ...joinBlocks(front) }];
   }
   // A heading without any text (e.g. last heading in the file) folds into nothing: drop empty sections,
   // but keep at least one.
   const nonEmpty = sections.filter((s) => s.paras.length > 0);
   const out: ParsedSection[] = (nonEmpty.length ? nonEmpty : sections.slice(0, 1)).map((s) => ({
     title: s.title,
-    text: s.paras.join('\n\n'),
+    ...joinBlocks(s.paras),
   }));
   if (front.length) {
-    const frontText = front.join('\n\n');
-    if (wordCount(frontText) < 40) {
+    const frontPart = joinBlocks(front);
+    if (wordCount(frontPart.text) < 40) {
       // A few stray words (book title, author line) before chapter 1: keep them in the first section.
-      out[0] = { title: out[0].title, text: out[0].text ? `${frontText}\n\n${out[0].text}` : frontText };
+      out[0] = { ...appendSection({ title: out[0].title, ...frontPart }, out[0]), title: out[0].title };
     } else {
-      out.unshift({ title: opts.frontTitle ?? 'Front matter', text: frontText });
+      out.unshift({ title: opts.frontTitle ?? 'Front matter', ...frontPart });
     }
   }
   return out;

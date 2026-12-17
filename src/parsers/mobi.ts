@@ -9,9 +9,12 @@ import type { ParsedBook, ParsedSection } from '../core/types';
 import { latin1 } from './encoding';
 import { ParseError, corrupt, drmError, emptyBook, tooLarge } from './errors';
 import { htmlToBlocks } from './html';
+import { ImageStore, type RichContext } from './rich';
 import { sniffImageType } from './epub';
 import {
   type Block,
+  appendSection,
+  joinBlocks,
   cleanInline,
   fillTitles,
   plainTextToSections,
@@ -376,18 +379,48 @@ export async function parseMobiBytes(bytes: Uint8Array, fileName: string, onProg
   onProgress?.(0.75);
 
   const dec = textDecoder(h.encoding);
+  const rich = mobiPictures(db, h0, base, h);
   const exthStr = (t: number) =>
     (h.exth.get(t) ?? h0.exth.get(t) ?? []).map((b) => cleanInline(textDecoder(h.encoding).decode(b))).filter(Boolean);
   const title = exthStr(503)[0] || cleanInline(h.fullName || h0.fullName) || cleanInline(db.name.replace(/_/g, ' ')) || titleFromFileName(fileName);
   const authors = exthStr(100);
   const author = authors.length ? [...new Set(authors)].slice(0, 3).join(', ') : undefined;
 
-  let sections = isKf8 ? kf8Sections(raw, dec) : mobi6Sections(raw, dec);
-  sections = sections.filter((s) => s.text.trim());
-  if (!sections.length) throw emptyBook('Kindle');
+  let sections = isKf8 ? kf8Sections(raw, dec, rich) : mobi6Sections(raw, dec, rich);
+  sections = sections.filter((s) => s.text.trim() || s.rich?.length);
+  if (!sections.some((s) => s.text.trim())) throw emptyBook('Kindle');
   const cover = findCover(db, h0);
   onProgress?.(0.95);
-  return { title, author, cover, sections: fillTitles(sections) };
+  const images = rich.images!.images;
+  return { title, author, cover, sections: fillTitles(sections), ...(images.length ? { images } : {}) };
+}
+
+/**
+ * Pictures of a Kindle book live in their own records. Old MOBI points at them with <img recindex="00012">,
+ * KF8 with src="kindle:embed:000C?mime=...": both count from the first picture record, starting at 1.
+ */
+function mobiPictures(db: PalmDb, h0: MobiHeader, base: number, h: MobiHeader): Omit<RichContext, 'skip'> {
+  const images = new ImageStore();
+  const firsts = [h.firstImage !== 0xffffffff ? base + h.firstImage : -1, h0.firstImage !== 0xffffffff ? h0.firstImage : -1].filter((x) => x > 0);
+  const load = (n: number): string | null => {
+    if (!Number.isFinite(n) || n < 1) return null;
+    for (const first of firsts) {
+      const key = `rec:${first + n - 1}`;
+      if (images.has(key)) return key;
+      const rec = db.records[first + n - 1];
+      if (rec && rec.length > 16 && sniffImageType(rec).startsWith('image/') && images.add(key, rec.slice()) !== null) return key;
+    }
+    return null;
+  };
+  return {
+    images,
+    imageKey: (src, el) => {
+      const kindle = /^kindle:embed:([0-9A-V]+)/i.exec(src);
+      if (kindle) return load(parseInt(kindle[1], 32));
+      const rec = el.getAttribute('recindex');
+      return rec ? load(parseInt(rec, 10)) : null;
+    },
+  };
 }
 
 async function parsePalmDoc(db: PalmDb, fileName: string, onProgress?: (f: number) => void): Promise<ParsedBook> {
@@ -479,7 +512,7 @@ function chooseToc(s: string, links: TocLink[]): TocLink[] {
   return best && best.length >= 2 ? best : [];
 }
 
-export function mobi6Sections(raw: Uint8Array, dec: TextDecoder): ParsedSection[] {
+export function mobi6Sections(raw: Uint8Array, dec: TextDecoder, rich?: Omit<RichContext, 'skip'>): ParsedSection[] {
   const s = latin1(raw);
   const links = findTocLinks(s, dec);
   const toc = chooseToc(s, links);
@@ -491,7 +524,7 @@ export function mobi6Sections(raw: Uint8Array, dec: TextDecoder): ParsedSection[
     const sections: ParsedSection[] = [];
     const toBlocks = (from: number, to: number) => {
       const bytes = raw.subarray(from, to);
-      return htmlToBlocks(cleanMobiHtml(dec.decode(bytes)));
+      return htmlToBlocks(cleanMobiHtml(dec.decode(bytes)), { rich });
     };
     // Front matter (excluding the TOC itself)
     const first = starts[0].target;
@@ -499,7 +532,7 @@ export function mobi6Sections(raw: Uint8Array, dec: TextDecoder): ParsedSection[
       ...toBlocks(0, Math.min(first, tocStart)),
       ...(tocEnd < first ? toBlocks(tocEnd, first) : []),
     ];
-    if (wordCount(front.map((b) => b.text).join(' ')) >= 40) sections.push({ title: 'Front matter', text: front.map((b) => b.text).join('\n\n') });
+    if (wordCount(front.map((b) => b.text).join(' ')) >= 40) sections.push({ title: 'Front matter', ...joinBlocks(front) });
     for (let i = 0; i < starts.length; i++) {
       const from = starts[i].target;
       const to = i + 1 < starts.length ? starts[i + 1].target : raw.length;
@@ -509,13 +542,13 @@ export function mobi6Sections(raw: Uint8Array, dec: TextDecoder): ParsedSection[
       const titleText = starts[i].label;
       if (blocks[0]?.kind === 'h' && sameText(blocks[0].text, titleText)) blocks = blocks.slice(1);
       else if (blocks[0] && sameText(blocks[0].text, titleText)) blocks = blocks.slice(1);
-      sections.push({ title: titleText, text: blocks.map((b) => b.text).join('\n\n') });
+      sections.push({ title: titleText, ...joinBlocks(blocks) });
     }
     return sections;
   }
   // No TOC: split on page breaks, then decide by headings.
   const html = dec.decode(raw);
-  const chunks = html.split(/<mbp:pagebreak[^>]*>/i).map((c) => htmlToBlocks(cleanMobiHtml(c)));
+  const chunks = html.split(/<mbp:pagebreak[^>]*>/i).map((c) => htmlToBlocks(cleanMobiHtml(c), { rich }));
   return sectionsFromFileBlocks(chunks);
 }
 
@@ -528,7 +561,7 @@ function sameText(a: string, b: string): boolean {
 // KF8
 // ---------------------------------------------------------------------------
 
-export function kf8Sections(raw: Uint8Array, dec: TextDecoder): ParsedSection[] {
+export function kf8Sections(raw: Uint8Array, dec: TextDecoder, rich?: Omit<RichContext, 'skip'>): ParsedSection[] {
   const html = dec.decode(raw);
   // Each part file starts with its skeleton (<?xml ...?> / <html ...>); fragments follow the skeleton.
   const starts: number[] = [];
@@ -543,7 +576,7 @@ export function kf8Sections(raw: Uint8Array, dec: TextDecoder): ParsedSection[] 
   const files: Block[][] = [];
   for (let i = 0; i < starts.length; i++) {
     const part = html.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : html.length);
-    files.push(htmlToBlocks(part.replace(/<\?xml[^>]*\?>/g, '')));
+    files.push(htmlToBlocks(part.replace(/<\?xml[^>]*\?>/g, ''), { rich }));
   }
   return sectionsFromFileBlocks(files);
 }
@@ -555,7 +588,13 @@ export function kf8Sections(raw: Uint8Array, dec: TextDecoder): ParsedSection[] 
  * - otherwise one section per part, titled by a short first line when it looks like a title.
  */
 export function sectionsFromFileBlocks(files: Block[][]): ParsedSection[] {
-  const nonEmpty = files.filter((f) => f.some((b) => b.text));
+  // Picture-only parts join the part before them.
+  const merged: Block[][] = [];
+  for (const f of files) {
+    if (f.some((b) => b.text) || !merged.length) merged.push([...f]);
+    else merged[merged.length - 1].push(...f);
+  }
+  const nonEmpty = merged.filter((f) => f.some((b) => b.text));
   if (!nonEmpty.length) return [];
   const leadHeading = (f: Block[]) => f.slice(0, 3).find((b) => b.kind === 'h');
   const withHeading = nonEmpty.filter((f) => leadHeading(f)).length;
@@ -563,9 +602,9 @@ export function sectionsFromFileBlocks(files: Block[][]): ParsedSection[] {
     const out: ParsedSection[] = [];
     for (const f of nonEmpty) {
       const h = leadHeading(f);
-      const body = f.filter((b) => b !== h).map((b) => b.text);
-      if (h || !out.length) out.push({ title: h ? prettifyHeading(h.text) : '', text: body.join('\n\n') });
-      else out[out.length - 1].text += `\n\n${body.join('\n\n')}`;
+      const body = joinBlocks(f.filter((b) => b !== h));
+      if (h || !out.length) out.push({ title: h ? prettifyHeading(h.text) : '', ...body });
+      else out[out.length - 1] = appendSection(out[out.length - 1], body);
     }
     return out;
   }
@@ -576,6 +615,6 @@ export function sectionsFromFileBlocks(files: Block[][]): ParsedSection[] {
   return nonEmpty.map((f) => {
     const first = f[0];
     const looksTitle = first && wordCount(first.text) <= 8 && !/[.!?,;]$/.test(first.text) && f.length > 1;
-    return { title: looksTitle ? prettifyHeading(first.text) : '', text: (looksTitle ? f.slice(1) : f).map((b) => b.text).join('\n\n') };
+    return { title: looksTitle ? prettifyHeading(first.text) : '', ...joinBlocks(looksTitle ? f.slice(1) : f) };
   });
 }

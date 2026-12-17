@@ -336,6 +336,8 @@ export interface EpubSpec {
   cover?: Uint8Array;
   /** extra toc entries pointing at fragments: [chapterId, fragment, title] */
   fragmentToc?: [string, string, string][];
+  /** extra manifest files (style sheets, pictures), paths relative to OEBPS/ */
+  extraFiles?: Record<string, { data: string | Uint8Array; mediaType: string }>;
 }
 
 export async function buildEpub(spec: EpubSpec): Promise<Uint8Array> {
@@ -367,6 +369,10 @@ export async function buildEpub(spec: EpubSpec): Promise<Uint8Array> {
         .map((t, i) => `<navPoint id="n${i}" playOrder="${i + 1}"><navLabel><text>${t.title}</text></navLabel><content src="${t.href}"/></navPoint>`)
         .join('')}</navMap></ncx>`;
     manifest.push('<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>');
+  }
+  for (const [path, f] of Object.entries(spec.extraFiles ?? {})) {
+    files[`OEBPS/${path}`] = f.data;
+    manifest.push(`<item id="x${manifest.length}" href="${path}" media-type="${f.mediaType}"/>`);
   }
   if (spec.cover) {
     files['OEBPS/images/cover.jpg'] = spec.cover;

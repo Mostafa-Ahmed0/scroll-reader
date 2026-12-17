@@ -15,7 +15,8 @@ export function parseHtmlBytes(bytes: Uint8Array, fileName: string): ParsedBook 
   const mains = Array.from(doc.getElementsByTagName('main'));
   const articles = Array.from(doc.getElementsByTagName('article'));
   const root = mains.length === 1 ? mains[0] : articles.length === 1 ? articles[0] : bodyOf(doc);
-  const blocks = domToBlocks(root, { dropChrome: root === bodyOf(doc) });
+  // Formatting only: pictures in web pages usually point at other sites, which Scroll never contacts.
+  const blocks = domToBlocks(root, { dropChrome: root === bodyOf(doc), rich: {} });
   if (!blocks.length) throw emptyBook('HTML');
 
   const meta = (name: string) =>

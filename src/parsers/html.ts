@@ -3,6 +3,10 @@
  * Block elements become paragraphs, h1-h6 become headings, script/style/svg etc. are dropped.
  */
 import { cleanInline, type Block } from './textUtils';
+import {
+  ATOMIC_TAGS, INLINE_TAGS, blockClass, escapeHtml, flagTags, flagsOf, imageMarkup, serializeRich, svgImages,
+  type RichContext, type StyleFlag,
+} from './rich';
 
 const SKIP = new Set([
   'head', 'script', 'style', 'svg', 'math', 'noscript', 'template', 'iframe', 'object', 'embed', 'video', 'audio',
@@ -23,6 +27,8 @@ export interface HtmlToBlocksOptions {
   dropChrome?: boolean;
   /** Record element ids -> index of the block they start (for TOC fragment links). */
   anchors?: Map<string, number>;
+  /** Also produce safe HTML per block (formatting and pictures). */
+  rich?: Omit<RichContext, 'skip'>;
 }
 
 /** Local name without prefix, case preserved (XML is case-sensitive: navMap, EncryptedData, FictionBook). */
@@ -46,19 +52,39 @@ function isNoteRef(el: Element, name: string): boolean {
   return false;
 }
 
-/** Convert a DOM subtree into blocks. */
+/** Convert a DOM subtree into blocks. With `opts.rich`, each block also gets safe HTML (see rich.ts). */
 export function domToBlocks(root: Node, opts: HtmlToBlocksOptions = {}): Block[] {
   const blocks: Block[] = [];
   let buf = '';
   const anchors = opts.anchors;
+  const rich: RichContext | null = opts.rich
+    ? { ...opts.rich, skip: (el, name) => SKIP.has(name) || isNoteRef(el, name) || isHidden(el) }
+    : null;
+  // Rich mode: the paragraph's HTML so far, inline tags still open, and the formatting of enclosing blocks.
+  let hbuf = '';
+  let hasImg = false;
+  const openInline: [string, string][] = [];
+  const blockFlags: Set<StyleFlag>[] = [];
 
   const flush = () => {
     const t = cleanInline(buf);
-    if (t) blocks.push({ kind: 'p', text: t });
+    if (rich) {
+      const inner = (hbuf + openInline.map((x) => x[1]).reverse().join('')).replace(/\s+/g, ' ').trim();
+      if (t || hasImg) {
+        const flags = new Set<StyleFlag>();
+        for (const f of blockFlags) f.forEach((x) => flags.add(x));
+        const html = t ? `<p${blockClass(flags)}>${inner}</p>` : `<div class="fig">${inner}</div>`;
+        blocks.push({ kind: 'p', text: t, html });
+      }
+      hbuf = openInline.map((x) => x[0]).join('');
+      hasImg = false;
+    } else if (t) blocks.push({ kind: 'p', text: t });
     buf = '';
   };
   const appendText = (s: string) => {
-    if (s) buf += s;
+    if (!s) return;
+    buf += s;
+    if (rich) hbuf += escapeHtml(s.replace(/\s+/g, ' '));
   };
 
   const walk = (node: Node, inPre: boolean) => {
@@ -77,10 +103,18 @@ export function domToBlocks(root: Node, opts: HtmlToBlocksOptions = {}): Block[]
     const el = node as Element;
     const name = node.nodeType === 1 ? tagName(el) : '#doc';
     if (node.nodeType === 1) {
+      if (rich && (name === 'img' || name === 'image' || name === 'svg')) {
+        const tag = name === 'svg' ? svgImages(el, rich) : imageMarkup(el, rich);
+        if (tag) {
+          hbuf += tag;
+          hasImg = true;
+        }
+        return;
+      }
       if (SKIP.has(name)) return;
       if (opts.dropChrome && CHROME.has(name)) return;
       if (isNoteRef(el, name)) return;
-      if (el.getAttribute('hidden') !== null || /display\s*:\s*none/i.test(el.getAttribute('style') ?? '')) return;
+      if (isHidden(el)) return;
       const isBlock = BLOCK.has(name);
       if (anchors) {
         const id = el.getAttribute('id') ?? (name === 'a' ? el.getAttribute('name') : null);
@@ -89,6 +123,23 @@ export function domToBlocks(root: Node, opts: HtmlToBlocksOptions = {}): Block[]
           // inline anchors belong to the paragraph being built.
           anchors.set(id, blocks.length + (isBlock && /\S/.test(buf) ? 1 : 0));
         }
+      }
+      if (rich && ATOMIC_TAGS.has(name)) {
+        // Lists, tables, quotes and code stay one piece so their structure survives.
+        flush();
+        const text = domToBlocks(el, { dropChrome: opts.dropChrome })
+          .map((b) => b.text)
+          .join('\n\n');
+        const html = serializeRich(el, rich);
+        if (anchors) {
+          const ids = el.querySelectorAll('[id], a[name]');
+          for (let i = 0; i < ids.length; i++) {
+            const id = ids[i].getAttribute('id') ?? ids[i].getAttribute('name');
+            if (id && !anchors.has(id)) anchors.set(id, blocks.length);
+          }
+        }
+        if (text || html.includes('<img')) blocks.push({ kind: 'p', text, html: text ? html : `<div class="fig">${html}</div>` });
+        return;
       }
       if (name === 'br') {
         flush();
@@ -102,15 +153,42 @@ export function domToBlocks(root: Node, opts: HtmlToBlocksOptions = {}): Block[]
       if (heading) {
         flush();
         const text = cleanInline(textOf(el));
-        if (text) blocks.push({ kind: 'h', level: Number(heading[1]), text });
+        if (text) {
+          const level = Number(heading[1]);
+          if (rich) {
+            let inner = '';
+            for (let c = el.firstChild; c; c = c.nextSibling) inner += serializeRich(c, rich);
+            blocks.push({ kind: 'h', level, text, html: `<h${level}${blockClass(flagsOf(el, rich.classes))}>${inner.replace(/\s+/g, ' ').trim()}</h${level}>` });
+          } else blocks.push({ kind: 'h', level, text });
+        }
         return;
       }
       if (isBlock) flush();
       if (CELL.has(name)) appendText(' ');
+      let close = '';
+      if (rich) {
+        if (isBlock) blockFlags.push(flagsOf(el, rich.classes));
+        else {
+          const [o, c] = flagTags(flagsOf(el, rich.classes));
+          const t = INLINE_TAGS.has(name) ? ({ i: 'em', b: 'strong', strike: 's', del: 's' } as Record<string, string>)[name] ?? name : '';
+          const open = (t ? `<${t}>` : '') + o;
+          close = c + (t ? `</${t}>` : '');
+          if (open) {
+            hbuf += open;
+            openInline.push([open, close]);
+          } else close = '';
+        }
+      }
       const pre = inPre || name === 'pre';
       for (let c = node.firstChild; c; c = c.nextSibling) walk(c, pre);
-      if (isBlock) flush();
-      else if (CELL.has(name)) appendText(' ');
+      if (isBlock) {
+        flush();
+        if (rich) blockFlags.pop();
+      } else if (CELL.has(name)) appendText(' ');
+      if (close) {
+        hbuf += close;
+        openInline.pop();
+      }
       return;
     }
     for (let c = node.firstChild; c; c = c.nextSibling) walk(c, inPre);
@@ -119,6 +197,10 @@ export function domToBlocks(root: Node, opts: HtmlToBlocksOptions = {}): Block[]
   walk(root, false);
   flush();
   return blocks;
+}
+
+function isHidden(el: Element): boolean {
+  return el.getAttribute('hidden') !== null || /display\s*:\s*none/i.test(el.getAttribute('style') ?? '');
 }
 
 /** Text of a heading element, skipping note refs and images; <br> becomes a space. */

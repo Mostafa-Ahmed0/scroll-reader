@@ -4,6 +4,7 @@ import { corrupt, emptyBook } from './errors';
 import { domToBlocks, firstByLocalName, parseMarkup, bodyOf, parseXml } from './html';
 import { cleanInline, fillTitles, sectionsFromBlocks, titleFromFileName } from './textUtils';
 import { openZip } from './zip';
+import { ImageStore, dataUrlBytes } from './rich';
 
 const STYLE_MAP = [
   "p[style-name='Title'] => h1.doc-title:fresh",
@@ -19,7 +20,7 @@ const STYLE_MAP = [
 
 interface MammothLike {
   convertToHtml(input: { arrayBuffer: ArrayBuffer; buffer: Uint8Array }, options?: object): Promise<{ value: string }>;
-  images: { imgElement(f: (img: unknown) => Promise<{ src: string }>): unknown };
+  images: { imgElement(f: (img: { contentType: string; read(enc: 'base64'): Promise<string> }) => Promise<{ src: string }>): unknown };
 }
 
 export async function parseDocxBytes(bytes: Uint8Array, fileName: string): Promise<ParsedBook> {
@@ -49,8 +50,8 @@ export async function parseDocxBytes(bytes: Uint8Array, fileName: string): Promi
       {
         styleMap: STYLE_MAP,
         includeDefaultStyleMap: true,
-        // Don't base64-encode images into the HTML: we only want text.
-        convertImage: mammoth.images.imgElement(() => Promise.resolve({ src: '' })),
+        // Pictures come through as data: URLs; the rich walker turns them into stored blobs.
+        convertImage: mammoth.images.imgElement(async (img) => ({ src: `data:${img.contentType};base64,${await img.read('base64')}` })),
       },
     );
     html = res.value;
@@ -68,10 +69,25 @@ export async function parseDocxBytes(bytes: Uint8Array, fileName: string): Promi
   // Footnotes/endnotes list that mammoth appends: keep (it's real text) but drop back-links.
   doc.querySelectorAll('a[href^="#footnote-ref"], a[href^="#endnote-ref"], sup > a[href^="#footnote"], sup > a[href^="#endnote"]').forEach((a) => a.remove());
 
-  const blocks = domToBlocks(bodyOf(doc));
+  const images = new ImageStore();
+  const blocks = domToBlocks(bodyOf(doc), {
+    rich: {
+      images,
+      imageKey: (src) => {
+        if (images.has(src)) return src;
+        const d = dataUrlBytes(src);
+        return d && images.add(src, d.data, d.mime) !== null ? src : null;
+      },
+    },
+  });
   if (!blocks.some((b) => b.text)) throw emptyBook('Word');
   if (!title || isJunkDocTitle(title)) title = titleFromFileName(fileName);
-  return { title, author, sections: fillTitles(sectionsFromBlocks(blocks, { singleTitle: title })) };
+  return {
+    title,
+    author,
+    sections: fillTitles(sectionsFromBlocks(blocks, { singleTitle: title })),
+    ...(images.images.length ? { images: images.images } : {}),
+  };
 }
 
 /** Template leftovers in core.xml titles. */

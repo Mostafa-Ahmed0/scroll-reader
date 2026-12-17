@@ -2,7 +2,8 @@
 import type { ParsedBook, ParsedSection } from '../core/types';
 import { ParseError, corrupt, drmError } from './errors';
 import { byLocalName, childrenByLocalName, domToBlocks, firstByLocalName, bodyOf, parseMarkup, parseXml } from './html';
-import { type Block, cleanInline, prettifyHeading, titleFromFileName, wordCount, yieldToUi } from './textUtils';
+import { type Block, appendSection, cleanInline, joinBlocks, prettifyHeading, titleFromFileName, wordCount, yieldToUi } from './textUtils';
+import { ImageStore, parseClassStyles, type ClassStyles } from './rich';
 import { openZip, resolveZipPath, type ZipArchive } from './zip';
 
 interface ManifestItem {
@@ -234,6 +235,38 @@ export async function parseEpubBytes(bytes: Uint8Array, fileName: string, onProg
     if (href && (type === 'toc' || type === 'cover')) guideSkip.add(resolveZipPath(opfPath, href).toLowerCase());
   }
 
+  // Formatting that lives in the book's style sheets (italic/bold/centred classes), and its pictures.
+  const classes: ClassStyles = new Map();
+  for (const item of manifest.values()) {
+    if (item.mediaType !== 'text/css' && !/\.css$/i.test(item.href)) continue;
+    const real = zip.find(item.href);
+    if (!real) continue;
+    try {
+      const css = await zip.text(real);
+      if (css.length < 2_000_000) parseClassStyles(css, classes);
+    } catch {
+      /* a broken style sheet only costs formatting */
+    }
+  }
+  const images = new ImageStore();
+  const imagePath = (docPath: string, src: string): string | null => {
+    if (/^[a-z][\w+.-]*:/i.test(src) && !/^file:/i.test(src)) return null; // remote / data: pictures are not loaded
+    const p = zip.find(resolveZipPath(docPath, safeDecode(src.split('#')[0])));
+    return p ?? null;
+  };
+  const loadImages = async (doc: Document, docPath: string) => {
+    for (const el of [...byLocalName(doc, 'img'), ...byLocalName(doc, 'image')]) {
+      const src = el.getAttribute('src') ?? el.getAttribute('xlink:href') ?? el.getAttribute('href') ?? '';
+      const p = src ? imagePath(docPath, src) : null;
+      if (!p || images.has(p)) continue;
+      try {
+        images.add(p, await zip.bytes(p), manifestType(manifest, p));
+      } catch {
+        /* missing picture: leave it out */
+      }
+    }
+  };
+
   // Walk the spine.
   const sections: ParsedSection[] = [];
   let anyText = false;
@@ -252,8 +285,17 @@ export async function parseEpubBytes(bytes: Uint8Array, fileName: string, onProg
       continue;
     }
     const anchors = new Map<string, number>();
-    const blocks = domToBlocks(bodyOf(doc), { anchors });
-    if (!blocks.length) continue; // cover image page, blank page
+    await loadImages(doc, real);
+    const blocks = domToBlocks(bodyOf(doc), {
+      anchors,
+      rich: { images, classes, imageKey: (src) => (src ? imagePath(real, src) : null) },
+    });
+    if (!blocks.length) continue; // blank page
+    if (!blocks.some((b) => b.text)) {
+      // A page of pictures only: the cover before any text is already in the library; later ones join the chapter.
+      if (sections.length) sections[sections.length - 1] = appendSection(sections[sections.length - 1], joinBlocks(blocks));
+      continue;
+    }
     anyText = true;
     const entries = tocByPath.get(real.toLowerCase()) ?? [];
     const isFrontOrBack = i < Math.max(3, spine.length * 0.2) || i > spine.length * 0.9 || !linear;
@@ -279,10 +321,7 @@ export async function parseEpubBytes(bytes: Uint8Array, fileName: string, onProg
       // Drop a leading heading that just repeats the section title.
       let start = 0;
       if (bs[0]?.kind === 'h' && sameTitle(bs[0].text, title)) start = 1;
-      return bs
-        .slice(start)
-        .map((b) => b.text)
-        .join('\n\n');
+      return joinBlocks(bs.slice(start));
     };
 
     if (splits.length === 0) {
@@ -291,50 +330,59 @@ export async function parseEpubBytes(bytes: Uint8Array, fileName: string, onProg
       if (toc.length && !leadingHeading && sections.length) {
         // Continuation of the previous chapter (books split into several files).
         const prev = sections[sections.length - 1];
-        const body = blocksToText(blocks, prev.title);
-        sections[sections.length - 1] = { title: prev.title, text: prev.text ? `${prev.text}\n\n${body}` : body };
+        sections[sections.length - 1] = appendSection(prev, blocksToText(blocks, prev.title));
         continue;
       }
       const title = heading && blocks.indexOf(heading) < 3 ? prettifyHeading(heading.text) : '';
-      sections.push({ title, text: blocksToText(blocks, title) });
+      sections.push({ title, ...blocksToText(blocks, title) });
       continue;
     }
     if (splits[0].at > 0) {
-      const pre = blocks.slice(0, splits[0].at);
-      const preText = pre.map((b) => b.text).join('\n\n');
-      if (sections.length && wordCount(preText) > 0) {
-        const prev = sections[sections.length - 1];
-        sections[sections.length - 1] = { title: prev.title, text: prev.text ? `${prev.text}\n\n${preText}` : preText };
-      } else if (preText) {
-        sections.push({ title: '', text: preText });
+      const pre = joinBlocks(blocks.slice(0, splits[0].at));
+      if (sections.length && (wordCount(pre.text) > 0 || pre.rich)) {
+        sections[sections.length - 1] = appendSection(sections[sections.length - 1], pre);
+      } else if (pre.text) {
+        sections.push({ title: '', ...pre });
       }
     }
     for (let s = 0; s < splits.length; s++) {
       const end = s + 1 < splits.length ? splits[s + 1].at : blocks.length;
       const part = blocks.slice(splits[s].at, end);
       const body = blocksToText(part, splits[s].title);
-      if (!body && s + 1 < splits.length) {
+      if (!body.text && s + 1 < splits.length) {
         // Empty section (e.g. "Part One" right before "Chapter 1"): merge the title into the next one.
         splits[s + 1] = { at: splits[s + 1].at, title: `${splits[s].title}: ${splits[s + 1].title}` };
         continue;
       }
-      sections.push({ title: splits[s].title, text: body });
+      sections.push({ title: splits[s].title, ...body });
     }
   }
 
   if (!anyText || !sections.some((s) => s.text.trim())) {
     throw new ParseError('empty', 'This EPUB has no readable text (it may contain only images, e.g. a comic or scanned book).');
   }
-  const nonEmpty = sections.filter((s) => s.text.trim());
+  const nonEmpty = sections.filter((s) => s.text.trim() || s.rich?.length);
   let n = 0;
   const finalSections = nonEmpty.map((s) => {
     n++;
-    return { title: s.title || `Section ${n}`, text: s.text };
+    return { ...s, title: s.title || `Section ${n}` };
   });
 
   onProgress?.(0.97);
   const cover = await findCover(zip, opf, manifest, opfPath).catch(() => undefined);
-  return { title: title || titleFromFileName(fileName), author, cover, sections: finalSections.length ? finalSections : [{ title: 'Section 1', text: '' }] };
+  return {
+    title: title || titleFromFileName(fileName),
+    author,
+    cover,
+    sections: finalSections.length ? finalSections : [{ title: 'Section 1', text: '' }],
+    ...(images.images.length ? { images: images.images } : {}),
+  };
+}
+
+function manifestType(manifest: Map<string, ManifestItem>, path: string): string | undefined {
+  const lower = path.toLowerCase();
+  for (const m of manifest.values()) if (m.href.toLowerCase() === lower) return m.mediaType || undefined;
+  return undefined;
 }
 
 function sameTitle(a: string, b: string): boolean {
